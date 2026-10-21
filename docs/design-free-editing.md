@@ -1,8 +1,14 @@
 # Design: free editing of the text
 
-Status: proposal (2026-10-21) · Context: Jorien Rijntjes (LiNT trainer,
-gemeente Nieuwegein), Merel Scholman's "editable" request · Parked 2026-09-25
-as "option 2", un-parked for design 2026-10-21
+Status: phases 1 and 2 built (2026-10-21, branch `feat/free-editing`), not
+deployed · Context: Jorien Rijntjes (LiNT trainer, gemeente Nieuwegein),
+Merel Scholman's "editable" request · Parked 2026-09-25 as "option 2",
+un-parked 2026-10-21
+
+As built, deviating from the proposal below: a text without any suggestions
+also opens in editor mode when free editing is on, so it can be edited too;
+and a superseded suggestion is left out of the toolbar counts entirely
+(it is no longer on screen) while the summary card counts it as handled.
 
 ## Motivation
 

@@ -472,7 +472,7 @@
         </footer>
     </div>
 
-    <script type="module" src="/src/visualizer/lint_ii_visualizer.js?v=78"></script>
+    <script type="module" src="/src/visualizer/lint_ii_visualizer.js?v=79"></script>
     <script type="module">
         const EXAMPLE_TEXTS = {
             1: `Jan gaat elke zaterdag naar de markt. Hij koopt er groenten en fruit. De markt is groot en druk. Er staan veel kraampjes met eten en drinken. Jan houdt van de kaasmarkt. De man achter de kraam geeft hem een stukje om te proeven. De kaas smaakt lekker. Jan koopt een groot stuk. Daarna drinkt hij een kop koffie bij het café op het plein. Hij fietst blij naar huis met zijn tas vol eten.`,
@@ -500,6 +500,9 @@
         const analyzeBtn = document.getElementById('analyze-btn')
         const status = document.getElementById('status')
         const viz = document.getElementById('viz')
+        // Free editing of sentences and "Verder bewerken". Off on a frozen
+        // study analysis, where every participant must get the same task.
+        if (!FROZEN_ID) viz.setAttribute('free-edit', '')
 
         const fileInput = document.getElementById("file-input")
         const uploadBtn = document.getElementById("upload-btn")
@@ -723,7 +726,8 @@
                 fullResultsReceived = true
                 const rawCount = data.suggestions?.suggestions?.length ?? 0
 
-                viz.setAttribute('mode', rawCount > 0 ? 'editor' : 'analysis')
+                // With free editing a text without suggestions is still editable.
+                viz.setAttribute('mode', rawCount > 0 || viz.hasAttribute('free-edit') ? 'editor' : 'analysis')
                 viz.data = data
                 viz.hidden = false
                 // Announce the number of suggestions the user can actually see
@@ -857,6 +861,16 @@
                 console.error(err)
             })
         }
+
+        // "Verder bewerken": the edited text goes back into the input box for
+        // another round. The analysis below it stays until the next Analyseren.
+        viz.addEventListener('lint-continue-editing', (e) => {
+            textInput.value = e.detail.text
+            textInput.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            textInput.focus({ preventScroll: true })
+            setStatus('De tekst met uw wijzigingen staat in het invoerveld. '
+                + 'Schrijf verder en klik op Analyseren voor nieuwe suggesties.', 'info')
+        })
 
         window.addEventListener('pagehide', () => {
             if (_currentJobId) navigator.sendBeacon(`/analyze-cancel/${_currentJobId}`)

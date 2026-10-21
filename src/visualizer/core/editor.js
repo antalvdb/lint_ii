@@ -66,6 +66,14 @@ export class EditorController {
         // by the page through /sentence-metrics (see textsNeedingMetrics).
         this._metricsByText = new Map()
         this._metricsFailed = new Map()  // text -> short reason ("HTTP 429", "time-out")
+        // sentenceIndex -> the user's own text for that sentence (free
+        // editing). It sits above every suggestion: output, metrics and the
+        // popup's current text all follow it. An empty string deletes the
+        // sentence. See setSentenceText.
+        this._userText = new Map()
+        // sentenceIndex -> ids of the pending suggestions an edit of that
+        // sentence superseded, so "Zet terug" can reopen them.
+        this._supersededBy = new Map()
 
         // Initialize all suggestions as pending
         if (data.suggestions?.suggestions) {
@@ -331,7 +339,9 @@ export class EditorController {
 
     /**
      * Aggregate cluster state: 'accepted' if any suggestion accepted,
-     * 'ignored' if all ignored, else 'pending'.
+     * 'superseded' if the rest were all ignored or superseded by a free edit
+     * of the sentence and at least one was superseded, 'ignored' if all
+     * ignored, else 'pending'.
      */
     getClusterState(clusterId) {
         const cluster = this._clusters.get(clusterId)
@@ -339,13 +349,15 @@ export class EditorController {
 
         let hasAccepted = false
         let allIgnored = true
+        let hasSuperseded = false
         for (const sid of cluster.suggestionIds) {
             const state = this._suggestionStates.get(sid)
             if (state === 'accepted') hasAccepted = true
-            if (state !== 'ignored') allIgnored = false
+            if (state === 'superseded') hasSuperseded = true
+            else if (state !== 'ignored') allIgnored = false
         }
         if (hasAccepted) return 'accepted'
-        if (allIgnored) return 'ignored'
+        if (allIgnored) return hasSuperseded ? 'superseded' : 'ignored'
         return 'pending'
     }
 
@@ -501,7 +513,9 @@ export class EditorController {
                     if (key) dims.add(key)
                 }
             }
-            const accepted = this.getClusterState(clusterId) === 'accepted'
+            // A sentence the user rewrote themselves counts as handled.
+            const state = this.getClusterState(clusterId)
+            const accepted = state === 'accepted' || state === 'superseded'
             for (const key of dims) {
                 const c = byKey.get(key)
                 c.total++
@@ -539,6 +553,15 @@ export class EditorController {
     getSentenceScoreChange(sentenceIndex) {
         const before = this._sentenceScore(this._originalSentenceMetrics[sentenceIndex], sentenceIndex)
         const after = this.getEffectiveSentenceLevel(sentenceIndex)
+        const own = this._userText.get(sentenceIndex)
+        if (own) {
+            if (this._metricsFailed.has(own)) {
+                return { before, after, scoring: false, failed: true,
+                         reason: this._metricsFailed.get(own) || null }
+            }
+            return { before, after, scoring: !this._metricsByText.has(own),
+                     failed: false, reason: null }
+        }
         const edits = this.getSuggestionsForSentence(sentenceIndex).filter(s =>
             this._suggestionStates.get(s.id) === 'accepted'
             && this.getChosenVariantKey(s.id) === 'edited'
@@ -627,7 +650,20 @@ export class EditorController {
         // folded into the first sentence's new_sentence_metrics, so it must
         // contribute nothing of its own (else it double-counts).
         if (this._absorbedSentences().has(sentenceIndex)) return this._emptyMetrics()
+        // The user's own text: scored once /sentence-metrics has returned it;
+        // until then the sentence keeps the metrics it had before the edit.
+        const own = this._userText.get(sentenceIndex)
+        if (own === '') return this._emptyMetrics()
+        if (own != null) {
+            const fetched = this._metricsByText.get(own)
+            if (fetched) return fetched
+        }
+        return this._suggestionMetrics(sentenceIndex)
+    }
 
+    /** A sentence's metrics from its accepted suggestions, ignoring any free
+     *  edit of it, else its original metrics. */
+    _suggestionMetrics(sentenceIndex) {
         const accepted = this.getSuggestionsForSentence(sentenceIndex)
             .filter(s => this._suggestionStates.get(s.id) === 'accepted')
 
@@ -802,7 +838,7 @@ export class EditorController {
 
     /**
      * Texts whose metrics the page should fetch: edited variants not yet
-     * scored, and accepted merges composed with a rewrite that no longer
+     * scored, free edits of a sentence, and accepted merges composed with a rewrite that no longer
      * shows its primary text (an edit, or a variant other than the one the
      * backend composed with). Texts that already failed are left out, so a
      * dead endpoint does not cause a request loop.
@@ -827,6 +863,7 @@ export class EditorController {
         for (let i = 0; i < (this._data.sentences || []).length; i++) {
             want(this._multiEditText(i))
         }
+        for (const text of this._userText.values()) want(text)
         return [...out]
     }
 
@@ -856,8 +893,9 @@ export class EditorController {
         this._announceText(text)
     }
 
-    /** Re-announce every suggestion currently showing `text`, and every
-     *  accepted merge composed into it, so the page re-renders them. */
+    /** Re-announce every suggestion currently showing `text`, every
+     *  accepted merge composed into it and every sentence the user rewrote
+     *  to it, so the page re-renders them. */
     _announceText(text) {
         const ids = new Set()
         for (const s of this.suggestions) {
@@ -874,6 +912,9 @@ export class EditorController {
             }
         }
         for (const id of ids) this._dispatchChange(id, this.getState(id))
+        for (const [i, own] of this._userText) {
+            if (own === text) this._dispatchSentenceChange(i, 'edited')
+        }
     }
 
     /**
@@ -885,6 +926,7 @@ export class EditorController {
      */
     _multiEditText(sentenceIndex) {
         if (this._absorbedSentences().has(sentenceIndex)) return null
+        if (this._userText.has(sentenceIndex)) return null
         const sentence = this._data.sentences?.[sentenceIndex]
         if (!sentence) return null
         const accepted = this.getSuggestionsForSentence(sentenceIndex)
@@ -952,7 +994,7 @@ export class EditorController {
      * Get suggestion counts by status
      */
     get counts() {
-        const counts = { pending: 0, accepted: 0, ignored: 0, total: 0 }
+        const counts = { pending: 0, accepted: 0, ignored: 0, superseded: 0, total: 0 }
         for (const status of this._suggestionStates.values()) {
             counts[status]++
             counts.total++
@@ -969,21 +1011,21 @@ export class EditorController {
      */
     get clusterCounts() {
         const counts = { pending: 0, accepted: 0, ignored: 0, total: 0 }
+        // A suggestion superseded by a free edit of its sentence is no longer
+        // on screen, so it is not counted at all.
+        const add = state => {
+            if (state === 'superseded') return
+            counts[state]++
+            counts.total++
+        }
         for (const [clusterId, cluster] of this._clusters) {
             if (cluster.wordIndices.size === 0) continue
-            counts[this.getClusterState(clusterId)]++
-            counts.total++
+            add(this.getClusterState(clusterId))
         }
         // Connectives and enumerations aren't clustered, but each is one
         // actionable unit the user sees and decides on, so count them here too.
-        for (const s of this.connectiveSuggestions) {
-            counts[this.getState(s.id)]++
-            counts.total++
-        }
-        for (const s of this.enumerationSuggestions) {
-            counts[this.getState(s.id)]++
-            counts.total++
-        }
+        for (const s of this.connectiveSuggestions) add(this.getState(s.id))
+        for (const s of this.enumerationSuggestions) add(this.getState(s.id))
         return counts
     }
 
@@ -1153,6 +1195,14 @@ export class EditorController {
      */
     reset(suggestionId) {
         if (!this._suggestionStates.has(suggestionId)) return
+        // The user's text of a merged sentence holds both halves; once the
+        // merge is undone the second half shows again, so the text would
+        // repeat it.
+        const undone = this.getSuggestion(suggestionId)
+        if (undone?.type === 'connective' && this.getState(suggestionId) === 'accepted') {
+            const first = (undone.merges_sentences || [])[0]
+            if (this._userText.has(first)) this.revertSentence(first)
+        }
         this._suggestionStates.set(suggestionId, 'pending')
         this._dispatchChange(suggestionId, 'pending')
 
@@ -1286,6 +1336,7 @@ export class EditorController {
     getCurrentSentenceText(sentenceIndex) {
         const sentence = this._data.sentences[sentenceIndex]
         if (!sentence) return ''
+        if (this._userText.has(sentenceIndex)) return this._userText.get(sentenceIndex)
 
         const accepted = this.getSuggestionsForSentence(sentenceIndex)
             .filter(s => this._suggestionStates.get(s.id) === 'accepted')
@@ -1529,6 +1580,7 @@ export class EditorController {
         // Absorbed into the preceding sentence by an accepted merge: emit
         // nothing (the merged text is carried by the first sentence).
         if (this._absorbedSentences().has(idx)) return ""
+        if (this._userText.has(idx)) return this._userText.get(idx)
 
         const sentence = this._data.sentences[idx]
         const accepted = this.getSuggestionsForSentence(idx).filter(
@@ -1654,6 +1706,91 @@ export class EditorController {
         return text.trim()
     }
 
+    // ── Free editing ─────────────────────────────────────────
+
+    /** Whether the user may rewrite a sentence freely. Not the absorbed half
+     *  of an accepted merge (its words live in the first sentence, which is
+     *  edited instead), nor a sentence shown as an accepted bulleted list,
+     *  which a text box cannot express. */
+    canEditSentence(sentenceIndex) {
+        if (!this._data.sentences?.[sentenceIndex]) return false
+        if (this._absorbedSentences().has(sentenceIndex)) return false
+        return !this._acceptedEnumerationFor(sentenceIndex)
+    }
+
+    /** The user's own text for a sentence, or null when it has none. */
+    getUserText(sentenceIndex) {
+        return this._userText.has(sentenceIndex) ? this._userText.get(sentenceIndex) : null
+    }
+
+    /** sentenceIndex -> text for every freely edited sentence, for logging. */
+    get userTexts() {
+        return Object.fromEntries(this._userText)
+    }
+
+    /** The sentence as it now reads (accepted suggestions or the user's own
+     *  text applied): where a free edit starts. */
+    getSentenceEditText(sentenceIndex) {
+        return this._sentenceOutputText(sentenceIndex)
+    }
+
+    /** Pending suggestions that an edit of this sentence makes stale: its own,
+     *  and any merge it is half of. */
+    _pendingOnSentence(sentenceIndex) {
+        return this.suggestions.filter(s =>
+            this._suggestionStates.get(s.id) === 'pending'
+            && (s.sentence_index === sentenceIndex
+                || (s.type === 'connective' && (s.merges_sentences || []).includes(sentenceIndex))))
+    }
+
+    /** How many pending suggestions an edit of this sentence would set aside. */
+    pendingCountForSentence(sentenceIndex) {
+        return this._pendingOnSentence(sentenceIndex).length
+    }
+
+    /**
+     * Replace a sentence with the user's own text. Its pending suggestions
+     * were made for text that no longer exists, so they become 'superseded'
+     * (hidden, and counted as handled); accepted ones stay accepted, as their
+     * changes are part of the text the edit started from. Several sentences
+     * may be typed (a split); empty text deletes the sentence, which with an
+     * edit of its neighbour is how two sentences are joined. Metrics arrive
+     * later (setTextMetrics). Returns false, changing nothing, when the
+     * sentence cannot be edited or the text equals what it now reads.
+     */
+    setSentenceText(sentenceIndex, text) {
+        if (!this.canEditSentence(sentenceIndex)) return false
+        const clean = (text || '').replace(/\s+/g, ' ').trim()
+        const norm = t => (t || '').replace(/\s+/g, ' ').trim()
+        if (clean === norm(this._sentenceOutputText(sentenceIndex))) return false
+
+        this._userText.set(sentenceIndex, clean)
+        const superseded = this._supersededBy.get(sentenceIndex) || new Set()
+        for (const s of this._pendingOnSentence(sentenceIndex)) {
+            this._suggestionStates.set(s.id, 'superseded')
+            superseded.add(s.id)
+        }
+        this._supersededBy.set(sentenceIndex, superseded)
+        this._metricsFailed.delete(clean)
+        this._dispatchSentenceChange(sentenceIndex, 'edited')
+        return true
+    }
+
+    /** Drop the user's own text for a sentence and reopen the suggestions it
+     *  superseded. Returns false when the sentence had no own text. */
+    revertSentence(sentenceIndex) {
+        if (!this._userText.has(sentenceIndex)) return false
+        this._userText.delete(sentenceIndex)
+        for (const id of this._supersededBy.get(sentenceIndex) || []) {
+            if (this._suggestionStates.get(id) === 'superseded') {
+                this._suggestionStates.set(id, 'pending')
+            }
+        }
+        this._supersededBy.delete(sentenceIndex)
+        this._dispatchSentenceChange(sentenceIndex, 'reverted')
+        return true
+    }
+
     /**
      * Listen for editor changes
      */
@@ -1668,6 +1805,14 @@ export class EditorController {
     _dispatchChange(suggestionId, newStatus) {
         this._eventTarget.dispatchEvent(new CustomEvent('editor-change', {
             detail: { suggestionId, status: newStatus, counts: this.counts }
+        }))
+    }
+
+    /** A change to a whole sentence (a free edit, its undo, or its arrived
+     *  score) rather than to one suggestion: suggestionId is null. */
+    _dispatchSentenceChange(sentenceIndex, newStatus) {
+        this._eventTarget.dispatchEvent(new CustomEvent('editor-change', {
+            detail: { suggestionId: null, sentenceIndex, status: newStatus, counts: this.counts }
         }))
     }
 }

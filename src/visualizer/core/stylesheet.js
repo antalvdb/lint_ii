@@ -470,8 +470,14 @@ export const css = `
             }
         }
 
-        .copy-result-btn {
+        .toolbar-actions {
             margin-left: auto;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+        }
+
+        .copy-result-btn, .continue-edit-btn {
             padding: 0.375rem 0.75rem;
             font-size: 0.875em;
             color: currentColor;
@@ -550,6 +556,26 @@ export const css = `
     .word[data-connective-id] {
         cursor: pointer;
     }
+
+    /* Free editing: words the user wrote themselves (a dotted underline, no
+       suggestion colour), and the placeholder of a deleted sentence. Plain
+       words of an editable text open their sentence on click. */
+    :host([free-edit][mode="editor"]) .sentence .word { cursor: pointer; }
+    .word.user-edited {
+        text-decoration: underline dotted color-mix(in oklch, currentColor 55%, transparent);
+        text-underline-offset: 0.25em;
+    }
+    .sentence-deleted .word {
+        font-style: italic;
+        font-size: 0.85em;
+        opacity: 0.6;
+    }
+    .sentence-edit-row {
+        margin-top: 0.6em;
+        padding-top: 0.5em;
+        border-top: 1px solid color-mix(in oklch, currentColor 15%, transparent);
+    }
+    .sentence-edit-row .edit-btn { margin-left: 0; }
 
     /* A sentence absorbed into the preceding one by an accepted merge is hidden;
        its text now lives in the merged first sentence. */

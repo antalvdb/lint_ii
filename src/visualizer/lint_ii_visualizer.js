@@ -1,9 +1,9 @@
-import { css } from './core/stylesheet.js?v=39'
+import { css } from './core/stylesheet.js?v=40'
 import { PopupController } from './core/popup.js'
 import { WheelHandlerMixin } from './core/wheel-handler.js'
 import { StatsData, StatsSpecs } from './core/stats.js?v=2'
-import { EditorController } from './core/editor.js?v=39'
-import { SuggestionPopupController } from './core/suggestion-popup.js?v=23'
+import { EditorController } from './core/editor.js?v=40'
+import { SuggestionPopupController } from './core/suggestion-popup.js?v=24'
 import { computeWordDiff, stripToken, suggestionTokens, capitalizeToken, rightToLeft } from './core/word-diff.js?v=3'
 
 // Suggestion types whose suggested_text is a complete, self-punctuated rewrite
@@ -19,7 +19,7 @@ const FULL_REWRITE_TYPES = new Set([
 
 export class LintIIVisualizer extends HTMLElement {
     static get observedAttributes() {
-        return ['view', 'mode']
+        return ['view', 'mode', 'free-edit']
     }
 
     constructor() {
@@ -60,6 +60,15 @@ export class LintIIVisualizer extends HTMLElement {
                 this.render()
             }
         }
+        if (name === 'free-edit' && this.isConnected && this._data) {
+            this.render()
+        }
+    }
+
+    /** Free editing of sentences and "Verder bewerken" (the free-edit
+     *  attribute). The page leaves it off on frozen study analyses. */
+    get freeEdit() {
+        return this.hasAttribute('free-edit')
     }
 
     get mode() {
@@ -89,7 +98,8 @@ export class LintIIVisualizer extends HTMLElement {
         this._data = value
         this._editorController = null
 
-        if (value.suggestions?.suggestions?.length > 0) {
+        // With free editing, a text without suggestions can still be edited.
+        if (value.suggestions?.suggestions?.length > 0 || (this.freeEdit && this.isEditorMode)) {
             this._editorController = new EditorController(value)
         }
 
@@ -224,7 +234,8 @@ export class LintIIVisualizer extends HTMLElement {
             const suggestionPopup = this.shadowRoot.querySelector('.suggestion-popup')
             this._suggestionPopupController = new SuggestionPopupController(
                 suggestionPopup,
-                this._editorController
+                this._editorController,
+                { freeEdit: this.freeEdit }
             )
             this.setupEditorEventListeners()
         }
@@ -291,9 +302,14 @@ export class LintIIVisualizer extends HTMLElement {
                         <span class="count-label">genegeerd</span>
                     </span>
                 </div>
-                <button class="copy-result-btn" title="Kopieer bewerkte tekst">
-                    Kopieer resultaat
-                </button>
+                <div class="toolbar-actions">
+                    ${this.freeEdit ? `<button class="continue-edit-btn" title="Zet de tekst met je wijzigingen in het invoerveld, om verder te schrijven en opnieuw te analyseren">
+                        Verder bewerken
+                    </button>` : ''}
+                    <button class="copy-result-btn" title="Kopieer bewerkte tekst">
+                        Kopieer resultaat
+                    </button>
+                </div>
             </div>
         `
     }
@@ -349,10 +365,10 @@ export class LintIIVisualizer extends HTMLElement {
      * the improvement registers even though the score bar in the header is
      * scrolled out of view while editing.
      */
-    _flashScoreDelta(suggestionId, suggestion, delta, levelFrom, levelTo) {
+    _flashScoreDelta(suggestionId, suggestion, delta, levelFrom, levelTo, anchorEl = null) {
         this.shadowRoot.querySelectorAll('.score-flash').forEach(el => el.remove())
 
-        let anchor = this.shadowRoot.querySelector(
+        let anchor = anchorEl || this.shadowRoot.querySelector(
             `.suggestion-changed[data-suggestion-id="${suggestionId}"]`
         )
         if (!anchor && suggestion) {
@@ -386,6 +402,9 @@ export class LintIIVisualizer extends HTMLElement {
         this.shadowRoot.querySelectorAll(
             `[data-sentence-index="${sentenceIndex}"][data-split-part]`
         ).forEach(el => el.remove())
+
+        // A sentence the user deleted has no score of its own.
+        if (this._editorController.getUserText?.(sentenceIndex) === '') return
 
         const levels = this._editorController.getEffectiveSentenceLevels(sentenceIndex)
         const sentenceEl = this.shadowRoot.querySelector(
@@ -473,7 +492,8 @@ export class LintIIVisualizer extends HTMLElement {
         const states = {}
         for (const s of this._data?.suggestions?.suggestions || []) states[s.id] = editor.getState(s.id)
         const score = editor.computeUpdatedScore()
-        return { states, edited_text: editor.getEditedText(), doc_score: score.score, doc_level: score.level }
+        return { states, user_texts: editor.userTexts, edited_text: editor.getEditedText(),
+                 doc_score: score.score, doc_level: score.level }
     }
 
     setupEditorEventListeners() {
@@ -502,6 +522,19 @@ export class LintIIVisualizer extends HTMLElement {
                     copyBtn.classList.remove('copied')
                     copyBtn.textContent = 'Kopieer resultaat'
                 }, 2000)
+            })
+        }
+
+        // "Verder bewerken": hand the edited text to the page, which puts it
+        // in the input box for another round of writing and analysis.
+        const continueBtn = this.shadowRoot.querySelector('.continue-edit-btn')
+        if (continueBtn) {
+            continueBtn.addEventListener('click', () => {
+                const text = this._editorController.getEditedText()
+                this._logInteraction('continue_editing', { text })
+                this.dispatchEvent(new CustomEvent('lint-continue-editing', {
+                    bubbles: true, composed: true, detail: { text },
+                }))
             })
         }
 
@@ -541,6 +574,9 @@ export class LintIIVisualizer extends HTMLElement {
             } finally {
                 this._requestMissingMetrics()
                 this._suggestionPopupController?.refreshFor?.(e.detail.suggestionId)
+                if (e.detail.sentenceIndex != null) {
+                    this._suggestionPopupController?.refreshSentence?.(e.detail.sentenceIndex)
+                }
             }
         })
 
@@ -564,6 +600,13 @@ export class LintIIVisualizer extends HTMLElement {
             }
             return false
         }
+        // Free editing: a word outside any suggestion opens its sentence. On
+        // click only, so hovering over plain text stays quiet.
+        const sentenceWordOf = (target) => {
+            if (!this.freeEdit) return null
+            const word = target.closest('.word')
+            return word?.closest('[data-sentence-index]') ? word : null
+        }
 
         contentArea.addEventListener('mouseover', (e) => {
             if (this._suggestionPopupController) showFor(e.target)
@@ -579,14 +622,21 @@ export class LintIIVisualizer extends HTMLElement {
         // Show popup on tap (touch devices) — click also fires on desktop so this
         // complements hover without breaking it.
         contentArea.addEventListener('click', (e) => {
-            if (this._suggestionPopupController) showFor(e.target)
+            if (!this._suggestionPopupController) return
+            if (showFor(e.target)) return
+            const word = sentenceWordOf(e.target)
+            if (word) {
+                const idx = Number(word.closest('[data-sentence-index]').dataset.sentenceIndex)
+                this._suggestionPopupController.showSentence(idx, word)
+            }
         })
 
         // Dismiss popup when tapping anywhere that is not a suggestion word/marker or the popup itself.
         this.shadowRoot.addEventListener('click', (e) => {
             if (!this._suggestionPopupController) return
             if (!e.target.closest('[data-cluster-id]') && !e.target.closest('[data-connective-id]')
-                && !e.target.closest('[data-enum-id]') && !e.target.closest('.suggestion-popup')) {
+                && !e.target.closest('[data-enum-id]') && !e.target.closest('.suggestion-popup')
+                && !sentenceWordOf(e.target)) {
                 this._suggestionPopupController._hideNow()
             }
         })
@@ -610,6 +660,10 @@ export class LintIIVisualizer extends HTMLElement {
         const { suggestionId, status } = e.detail
         const beforeScore = this._lastDocScore
         const beforeLevel = this._lastDocLevel
+        if (e.detail.sentenceIndex != null) {
+            this._onSentenceChange(e.detail.sentenceIndex, beforeScore, beforeLevel)
+            return
+        }
         try {
             this.updateSuggestionStatus(suggestionId, status)
         } catch (err) {
@@ -656,6 +710,36 @@ export class LintIIVisualizer extends HTMLElement {
             && Math.abs(after.score - beforeScore) >= 0.05) {
             try {
                 this._flashScoreDelta(suggestionId, suggestion, after.score - beforeScore, beforeLevel, after.level)
+            } catch (err) {
+                console.error('score flash failed:', err)
+            }
+        }
+        this._lastDocScore = after.score
+        this._lastDocLevel = after.level
+    }
+
+    /** A free edit of a sentence, its undo, or its arrived score: re-render
+     *  the sentence, the chips of merges it is part of, the toolbar and the
+     *  scores, and flash the change in the document score. */
+    _onSentenceChange(idx, beforeScore, beforeLevel) {
+        this._replaceSentenceEl(idx)
+        this.updateSentenceScore(idx)
+        // A merge with this sentence as its second half shows its chip at the
+        // start of this sentence; one with it as first half, at the next.
+        try { this._refreshConnectiveMarkers() } catch (err) {
+            console.error('connective refresh failed:', err)
+        }
+        this.updateEditorToolbar()
+        this.updateDocumentScore()
+
+        const after = this._editorController.computeUpdatedScore()
+        if (beforeScore != null && after.score != null && Math.abs(after.score - beforeScore) >= 0.05) {
+            // The sentence span has no box of its own; its words do.
+            const anchor = this.shadowRoot.querySelector(
+                `[data-sentence-index="${idx}"]:not([data-split-part]) .word`)
+            try {
+                this._flashScoreDelta(null, { sentence_index: idx }, after.score - beforeScore,
+                    beforeLevel, after.level, anchor)
             } catch (err) {
                 console.error('score flash failed:', err)
             }
@@ -913,7 +997,7 @@ export class LintIIVisualizer extends HTMLElement {
                 `.connective-marker[data-connective-id="${c.id}"]`)
             if (state === 'pending' && !chip) {
                 this._replaceSentenceEl(second)          // bring the chip back
-            } else if (state === 'ignored' && chip) {
+            } else if ((state === 'ignored' || state === 'superseded') && chip) {
                 chip.remove()
             }
         }
@@ -1156,6 +1240,9 @@ export class LintIIVisualizer extends HTMLElement {
     }
 
     renderSentence(sentence, idx) {
+        const own = this._editorController?.getUserText?.(idx)
+        if (own != null) return this._renderUserSentence(idx, own)
+
         const tokens = sentence.word_features.filter(token => {
             if (token.pos !== 'PUNCT') return true
             return 'punctuation' in token
@@ -1179,6 +1266,33 @@ export class LintIIVisualizer extends HTMLElement {
                     data-concrete-prop="${sentence.proportion_of_concrete_nouns}">
                     ${sentence.difficulty_level ?? '?'}
                 </span>
+            </span>
+        </span>`
+    }
+
+    /** A sentence the user rewrote: their words, unmarked by suggestions (the
+     *  ones made for the old text are superseded), each opening the sentence
+     *  popup. A deleted sentence leaves a small placeholder, so it can be
+     *  restored. The level badge is refined by updateSentenceScore. */
+    _renderUserSentence(idx, text) {
+        if (text === '') {
+            return `<span class="sentence sentence-deleted" data-level="" data-sentence-index="${idx}">
+                <span class="sent-start-group"><span class="sent-idx">${idx + 1}</span></span>
+                <span class="word user-edited" title="Deze zin is verwijderd; klik om hem terug te zetten">zin verwijderd</span>
+            </span>`
+        }
+        const level = this._editorController.getEffectiveSentenceLevels(idx)[0]?.level
+        const words = text.split(/\s+/).filter(Boolean)
+            .map(t => `<span class="word user-edited">${this._escapeHtml(t)}</span>`).join(' ')
+        return `<span class="sentence" data-level="${level ?? ''}" data-sentence-index="${idx}">
+            <span class="sent-start-group">
+                <span class="sent-idx">${idx + 1}</span>
+                <span class="sent-start"></span>
+            </span>
+            ${words}
+            <span class="sent-end-group">
+                <span class="sent-end"></span>
+                <span class="level-badge">${level ?? '?'}</span>
             </span>
         </span>`
     }

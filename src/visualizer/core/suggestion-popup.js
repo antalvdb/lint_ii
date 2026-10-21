@@ -72,14 +72,19 @@ export function sentenceScoreText({ before, after, scoring, failed, reason }) {
 }
 
 export class SuggestionPopupController {
-    constructor(popupElement, editorController) {
+    constructor(popupElement, editorController, { freeEdit = false } = {}) {
         this._popup = popupElement
         this._editor = editorController
+        // Free editing of whole sentences (off on frozen study pages).
+        this._freeEdit = freeEdit
         this._currentClusterId = null
+        // The sentence an open sentence popup shows (free editing), else null.
+        this._currentSentenceIdx = null
         this._hideTimeout = null
-        // { suggestionId } while the user is editing a suggestion's text. The
-        // popup is pinned meanwhile: hover-out, other words and outside clicks
-        // must not throw away what they typed.
+        // { suggestionId } while the user is editing a suggestion's text, or
+        // { sentenceIndex } while editing a whole sentence. The popup is
+        // pinned meanwhile: hover-out, other words and outside clicks must not
+        // throw away what they typed.
         this._editing = null
         // What the open popup shows, so hover jitter over one span logs one
         // popup_open rather than dozens (see _log).
@@ -117,6 +122,28 @@ export class SuggestionPopupController {
         this._popup.addEventListener('click', (e) => {
             const button = e.target.closest('button')
             if (!button) return
+
+            // Whole-sentence actions carry a sentence index, not a suggestion
+            // id. Like the edit buttons below, they re-render the popup.
+            if (button.dataset.sentenceIndex != null) {
+                const idx = Number(button.dataset.sentenceIndex)
+                if (button.classList.contains('sentence-edit-btn')) {
+                    e.stopPropagation()
+                    this._startSentenceEdit(idx)
+                } else if (button.classList.contains('sentence-apply-btn')) {
+                    e.stopPropagation()
+                    this._applySentenceEdit(idx)
+                } else if (button.classList.contains('sentence-cancel-btn')) {
+                    this._log('sentence_edit_cancel', { sentence_index: idx })
+                    this._stopEditing()
+                    this._hideNow()
+                } else if (button.classList.contains('sentence-revert-btn')) {
+                    this._log('sentence_revert', { sentence_index: idx })
+                    this._editor.revertSentence(idx)
+                    this._hideNow()
+                }
+                return
+            }
 
             const suggestionId = button.dataset.suggestionId
             if (!suggestionId) return
@@ -181,14 +208,20 @@ export class SuggestionPopupController {
         // In the edit box: Escape cancels, Ctrl/Cmd+Enter applies.
         this._popup.addEventListener('keydown', (e) => {
             if (!this._editing || !e.target.classList?.contains('edit-text')) return
+            const { suggestionId, sentenceIndex } = this._editing
             if (e.key === 'Escape') {
                 e.preventDefault()
-                this._log('edit_cancel', { suggestion_id: this._editing.suggestionId, via: 'escape' })
+                if (sentenceIndex != null) {
+                    this._log('sentence_edit_cancel', { sentence_index: sentenceIndex, via: 'escape' })
+                } else {
+                    this._log('edit_cancel', { suggestion_id: suggestionId, via: 'escape' })
+                }
                 this._stopEditing()
                 this._hideNow()
             } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault()
-                this._applyEdit(this._editing.suggestionId)
+                if (sentenceIndex != null) this._applySentenceEdit(sentenceIndex)
+                else this._applyEdit(suggestionId)
             }
         })
 
@@ -215,6 +248,7 @@ export class SuggestionPopupController {
         if (!suggestions.length) return
 
         this._currentClusterId = clusterId
+        this._currentSentenceIdx = null
 
         this._popup.innerHTML = this._renderClusterContent(suggestions)
         this._popup.classList.add('visible')
@@ -250,6 +284,7 @@ export class SuggestionPopupController {
         if (!suggestion) return
 
         this._currentClusterId = null
+        this._currentSentenceIdx = null
         this._popup.innerHTML = this._renderConnectiveSuggestion(suggestion)
         this._logOpen('connective', [suggestionId])
         this._popup.classList.add('visible')
@@ -314,6 +349,7 @@ export class SuggestionPopupController {
                     ${buttonsHTML}
                 </div>
             </div>
+            ${status === 'accepted' ? this._sentenceEditRow(suggestion.sentence_index) : ''}
         `
     }
 
@@ -329,6 +365,7 @@ export class SuggestionPopupController {
         if (!suggestion) return
 
         this._currentClusterId = null
+        this._currentSentenceIdx = null
         this._popup.innerHTML = this._renderEnumerationSuggestion(suggestion)
         this._popup.classList.add('visible')
         this._logOpen('enumeration', [suggestionId])
@@ -415,6 +452,7 @@ export class SuggestionPopupController {
             if (!this._popup.dataset.hovered) {
                 this._popup.classList.remove('visible')
                 this._currentClusterId = null
+                this._currentSentenceIdx = null
                 this._logClose()
             }
         }, 300)
@@ -436,6 +474,7 @@ export class SuggestionPopupController {
         delete this._popup.dataset.hovered
         this._popup.classList.remove('visible')
         this._currentClusterId = null
+        this._currentSentenceIdx = null
         this._logClose()
     }
 
@@ -498,6 +537,7 @@ export class SuggestionPopupController {
      *  instance its score arrived). Never while the user is editing. */
     refreshFor(suggestionId) {
         if (this._editing || this._currentClusterId == null) return
+        if (suggestionId == null) return
         if (!this._popup.classList.contains('visible')) return
         const shown = this._editor.getClusterSuggestions(this._currentClusterId)
         if (!shown.some(s => s.id === suggestionId)) return
@@ -515,6 +555,157 @@ export class SuggestionPopupController {
 
     _stopEditing() {
         this._editing = null
+    }
+
+    // ── Free editing of a whole sentence ─────────────────────
+
+    /** Below a suggestion popup: rewrite the whole sentence yourself. */
+    _sentenceEditRow(sentenceIndex) {
+        if (!this._freeEdit || sentenceIndex == null) return ''
+        if (!this._editor.canEditSentence?.(sentenceIndex)) return ''
+        return `
+            <div class="sentence-edit-row">
+                <button class="edit-btn sentence-edit-btn" data-sentence-index="${sentenceIndex}"
+                    title="De hele zin zelf herschrijven">Hele zin zelf bewerken</button>
+            </div>`
+    }
+
+    /**
+     * The popup for a sentence without a suggestion under the click, or one
+     * the user rewrote: what it now reads, its score, and Bewerk / Zet terug.
+     */
+    showSentence(sentenceIndex, targetElement) {
+        if (this._editing || !this._freeEdit) return
+        if (!this._editor.canEditSentence?.(sentenceIndex)) return
+        this._cancelHide()
+        this._currentClusterId = null
+        this._currentSentenceIdx = sentenceIndex
+        this._popup.innerHTML = this._renderSentencePopup(sentenceIndex)
+        this._popup.classList.add('visible')
+        this._logOpen('sentence', [`s${sentenceIndex}`])
+        this._placeNear(targetElement)
+    }
+
+    /** Re-render an open sentence popup after its sentence changed (an edit,
+     *  its undo, or its score arriving). Never while the user is editing. */
+    refreshSentence(sentenceIndex) {
+        if (this._editing || this._currentSentenceIdx !== sentenceIndex) return
+        if (!this._popup.classList.contains('visible')) return
+        this._popup.innerHTML = this._renderSentencePopup(sentenceIndex)
+    }
+
+    _renderSentencePopup(idx) {
+        const own = this._editor.getUserText(idx)
+        const edited = own != null
+        let scoreLine = ''
+        if (edited) {
+            const line = sentenceScoreText(this._editor.getSentenceScoreChange(idx))
+            if (line) scoreLine = `<div class="sentence-score sentence-score-${line.trend}">${this._escapeHtml(line.text)}</div>`
+        } else {
+            const { score, level } = this._editor.getEffectiveSentenceLevel(idx)
+            if (score != null) {
+                scoreLine = `<div class="sentence-score sentence-score-same">Deze zin: ${fmtScore(score)} · niveau ${level}</div>`
+            }
+        }
+        const text = edited && own === ''
+            ? '<em>Deze zin is verwijderd.</em>'
+            : this._escapeHtml(this._editor.getSentenceEditText(idx))
+        const revert = edited
+            ? `<button class="reset-btn sentence-revert-btn" data-sentence-index="${idx}" title="De zin terugzetten zoals hij was, met de suggesties">Zet terug</button>`
+            : ''
+        return `
+            <div class="suggestion-popup-content">
+                <div class="suggestion-header">
+                    <span class="suggestion-type">Zin ${idx + 1}</span>
+                    ${edited ? '<span class="status-badge accepted">Eigen tekst</span>' : ''}
+                </div>
+                ${scoreLine}
+                <div class="suggestion-comparison">
+                    <div class="original">
+                        <span class="label">Huidig:</span>
+                        <span class="text">${text}</span>
+                    </div>
+                </div>
+                <div class="suggestion-actions">
+                    <button class="accept-btn sentence-edit-btn" data-sentence-index="${idx}" title="Deze zin zelf aanpassen">Bewerk zin</button>
+                    ${revert}
+                </div>
+            </div>`
+    }
+
+    _startSentenceEdit(idx) {
+        if (!this._editor.canEditSentence?.(idx)) return
+        const startText = this._editor.getSentenceEditText(idx)
+        this._cancelHide()
+        this._log('sentence_edit_start', { sentence_index: idx, text: startText })
+        this._editing = { sentenceIndex: idx }
+        this._currentClusterId = null
+        this._currentSentenceIdx = idx
+        this._popup.innerHTML = this._renderSentenceEditPanel(idx, startText)
+        this._popup.scrollTop = 0
+        const ta = this._popup.querySelector('.edit-text')
+        if (ta) {
+            ta.focus()
+            ta.setSelectionRange(ta.value.length, ta.value.length)
+        }
+    }
+
+    _applySentenceEdit(idx) {
+        const ta = this._popup.querySelector('.edit-text')
+        if (!ta) return
+        if (!this._editor.setSentenceText(idx, ta.value)) {
+            this._log('sentence_edit_rejected', { sentence_index: idx, text: ta.value })
+            const msg = this._popup.querySelector('.edit-message')
+            if (msg) {
+                msg.textContent = 'Je tekst is gelijk aan de huidige zin; pas hem eerst aan.'
+                msg.hidden = false
+            }
+            return
+        }
+        this._log('sentence_edit_apply', { sentence_index: idx, text: ta.value })
+        this._stopEditing()
+        // Stay open on the sentence, so its score line shows the result.
+        this._currentSentenceIdx = idx
+        this._popup.innerHTML = this._renderSentencePopup(idx)
+        this._popup.scrollTop = 0
+    }
+
+    _renderSentenceEditPanel(idx, startText) {
+        const pending = this._editor.pendingCountForSentence(idx)
+        const pendingNote = pending > 0
+            ? ` Je tekst vervangt ${pending === 1 ? 'de open suggestie' : `de ${pending} open suggesties`} voor deze zin; met Zet terug krijg je ${pending === 1 ? 'hem' : 'ze'} terug.`
+            : ''
+        return `
+            <div class="suggestion-popup-content edit-panel">
+                <div class="suggestion-header">
+                    <span class="suggestion-type">Zin ${idx + 1} bewerken</span>
+                </div>
+                <textarea class="edit-text" rows="4" lang="nl" spellcheck="true"
+                    aria-label="Eigen tekst voor zin ${idx + 1}">${this._escapeHtml(startText)}</textarea>
+                <div class="edit-message" role="alert" hidden></div>
+                <div class="suggestion-note">
+                    Je mag de zin ook in meer zinnen opsplitsen. Laat het vak leeg om de zin te verwijderen.${pendingNote}
+                    De score wordt opnieuw berekend zodra je de tekst toepast.
+                </div>
+                <div class="suggestion-actions">
+                    <button class="accept-btn sentence-apply-btn" data-sentence-index="${idx}" title="Toepassen (Ctrl+Enter)">Toepassen</button>
+                    <button class="ignore-btn sentence-cancel-btn" data-sentence-index="${idx}" title="Annuleren (Esc)">Annuleren</button>
+                </div>
+            </div>`
+    }
+
+    /** Place the popup below a target, kept inside the viewport. */
+    _placeNear(targetElement) {
+        const rect = targetElement.getBoundingClientRect()
+        this._popup.style.top = `${rect.bottom + 8}px`
+        this._popup.style.left = `${rect.left}px`
+        const popupRect = this._popup.getBoundingClientRect()
+        if (popupRect.right > window.innerWidth - 16) {
+            this._popup.style.left = `${window.innerWidth - popupRect.width - 16}px`
+        }
+        if (popupRect.bottom > window.innerHeight - 16) {
+            this._popup.style.top = `${Math.max(8, rect.top - popupRect.height - 8)}px`
+        }
     }
 
     _renderEditPanel(suggestion, startText) {
@@ -557,15 +748,17 @@ export class SuggestionPopupController {
      * Render popup content for a cluster of suggestions.
      */
     _renderClusterContent(suggestions) {
+        const editRow = suggestions.length
+            ? this._sentenceEditRow(suggestions[0].sentence_index) : ''
         if (suggestions.length === 1) {
-            return this._renderSingleSuggestion(suggestions[0])
+            return this._renderSingleSuggestion(suggestions[0]) + editRow
         }
 
         const sections = suggestions.map((s, i) =>
             this._renderSuggestionSection(s, i + 1, suggestions.length)
         ).join('')
 
-        return `<div class="suggestion-popup-content">${sections}</div>`
+        return `<div class="suggestion-popup-content">${sections}</div>${editRow}`
     }
 
     /**
