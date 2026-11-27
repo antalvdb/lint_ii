@@ -133,6 +133,16 @@ only for changed text, at most one request in flight. A fast typist pausing
 every few seconds stays far below 60 per minute. On a 429 or a time-out the
 line says "score volgt bij Toepassen" and stops trying until the next apply.
 
+Built 2026-11-27 (`SuggestionPopupController._startLiveScore`,
+`EditorController.draftSentenceScore`), in both edit boxes: a whole sentence
+and "Bewerk" on a suggestion. The line sits above the text box, dims while
+the draft is ahead of it, and compares with the original sentence, like the
+line after Toepassen. A draft scored while typing is kept, so Toepassen then
+needs no request of its own; a draft that failed is not marked as failed, so
+Toepassen still tries once. The sentence as it reads and a rewrite's own
+variants are shown without a request. It is tied to `free-edit`, so the
+"Bewerk" box on a frozen study page is unchanged. Not yet on an iPhone.
+
 ### Phase 4 (optional): new suggestions for an edited sentence
 
 "Nieuwe suggesties voor deze zin" sends one sentence through the suggestion

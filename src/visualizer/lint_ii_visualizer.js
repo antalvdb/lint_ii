@@ -1,9 +1,9 @@
-import { css } from './core/stylesheet.js?v=40'
+import { css } from './core/stylesheet.js?v=41'
 import { PopupController } from './core/popup.js'
 import { WheelHandlerMixin } from './core/wheel-handler.js'
 import { StatsData, StatsSpecs } from './core/stats.js?v=2'
-import { EditorController } from './core/editor.js?v=40'
-import { SuggestionPopupController } from './core/suggestion-popup.js?v=24'
+import { EditorController } from './core/editor.js?v=41'
+import { SuggestionPopupController } from './core/suggestion-popup.js?v=25'
 import { computeWordDiff, stripToken, suggestionTokens, capitalizeToken, rightToLeft } from './core/word-diff.js?v=3'
 
 // Suggestion types whose suggested_text is a complete, self-punctuated rewrite
@@ -235,7 +235,10 @@ export class LintIIVisualizer extends HTMLElement {
             this._suggestionPopupController = new SuggestionPopupController(
                 suggestionPopup,
                 this._editorController,
-                { freeEdit: this.freeEdit }
+                // The live score while typing comes with free editing, so a
+                // frozen study page keeps the edit box its judges have seen.
+                { freeEdit: this.freeEdit,
+                  scoreText: this.freeEdit ? text => this._fetchSentenceMetrics(text, 8000) : null }
             )
             this.setupEditorEventListeners()
         }
@@ -255,31 +258,41 @@ export class LintIIVisualizer extends HTMLElement {
         for (const text of editor.textsNeedingMetrics()) {
             if (this._metricsInFlight.has(text)) continue
             this._metricsInFlight.add(text)
-            // A stalled mobile connection must end as a visible failure, not
-            // an endless "score wordt berekend…". The call itself takes ms.
-            const timeout = new AbortController()
-            const timer = setTimeout(() => timeout.abort(), 15000)
-            fetch('/sentence-metrics', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text }),
-                signal: timeout.signal,
-            })
-                .then(r => r.ok ? r.json() : Promise.reject(new Error(`fout ${r.status}`)))
+            this._fetchSentenceMetrics(text)
                 .then(metrics => {
                     if (this._editorController === editor) editor.setTextMetrics(text, metrics)
                 })
                 .catch(err => {
-                    const reason = err.name === 'AbortError' ? 'time-out'
-                        : /^fout \d+$/.test(err.message) ? err.message : 'netwerkfout'
-                    console.warn('sentence-metrics failed:', reason, err)
-                    if (this._editorController === editor) editor.markMetricsFailed(text, reason)
+                    if (this._editorController === editor) editor.markMetricsFailed(text, err.message)
                 })
-                .finally(() => {
-                    clearTimeout(timer)
-                    this._metricsInFlight.delete(text)
-                })
+                .finally(() => this._metricsInFlight.delete(text))
         }
+    }
+
+    /**
+     * Score a text through /sentence-metrics (spaCy only, no LLM). Resolves
+     * with its metrics; rejects with an Error whose message is a short reason
+     * fit to show ("fout 429", "time-out", "netwerkfout"). A stalled mobile
+     * connection must end as a visible failure, not an endless "score wordt
+     * berekend…", hence the time-out. The call itself takes milliseconds.
+     */
+    _fetchSentenceMetrics(text, timeoutMs = 15000) {
+        const timeout = new AbortController()
+        const timer = setTimeout(() => timeout.abort(), timeoutMs)
+        return fetch('/sentence-metrics', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+            signal: timeout.signal,
+        })
+            .then(r => r.ok ? r.json() : Promise.reject(new Error(`fout ${r.status}`)))
+            .catch(err => {
+                const reason = err.name === 'AbortError' ? 'time-out'
+                    : /^fout \d+$/.test(err.message) ? err.message : 'netwerkfout'
+                console.warn('sentence-metrics failed:', reason, err)
+                throw new Error(reason)
+            })
+            .finally(() => clearTimeout(timer))
     }
 
     renderEditorToolbar() {

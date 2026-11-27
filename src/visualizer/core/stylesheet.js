@@ -726,6 +726,10 @@ export const css = `
     .sentence-score-harder { color: hsl(0, 60%, 45%); }
     .sentence-score-same, .sentence-score-scoring { font-weight: 400; opacity: 0.75; }
     .sentence-score-failed { font-weight: 400; color: hsl(0, 60%, 45%); }
+    /* In an edit box: the score of the draft. It keeps its line while empty,
+       so the text box does not jump, and dims while the draft is ahead of it. */
+    .live-score { min-height: 1.35em; margin-bottom: 0; transition: opacity 0.15s; }
+    .live-score-stale { opacity: 0.45; }
     @media (prefers-color-scheme: dark) {
         .sentence-score-easier { color: hsl(145, 50%, 60%); }
         .sentence-score-harder { color: hsl(0, 70%, 68%); }

@@ -42,6 +42,11 @@ export function variantLabels(variants) {
 
 const fmtScore = v => v.toFixed(1).replace('.', ',')
 
+// Live score while typing: the pause after the last keystroke before a draft
+// is scored, and the longest text /sentence-metrics accepts.
+const LIVE_SCORE_DELAY_MS = 1000
+const LIVE_SCORE_MAX_CHARS = 2000
+
 /**
  * The popup's one-line summary of how an accepted change moved its sentence's
  * LiNT score: { text, trend } with trend 'easier' | 'harder' | 'same' |
@@ -72,11 +77,17 @@ export function sentenceScoreText({ before, after, scoring, failed, reason }) {
 }
 
 export class SuggestionPopupController {
-    constructor(popupElement, editorController, { freeEdit = false } = {}) {
+    constructor(popupElement, editorController, { freeEdit = false, scoreText = null } = {}) {
         this._popup = popupElement
         this._editor = editorController
         // Free editing of whole sentences (off on frozen study pages).
         this._freeEdit = freeEdit
+        // text -> Promise of its metrics (/sentence-metrics), for the live
+        // score line in an edit box. Without it the edit boxes have no such
+        // line and an edit is scored on Toepassen only, as on frozen pages.
+        this._scoreText = scoreText
+        // The live score of the open edit box (see _startLiveScore).
+        this._live = null
         this._currentClusterId = null
         // The sentence an open sentence popup shows (free editing), else null.
         this._currentSentenceIdx = null
@@ -223,6 +234,11 @@ export class SuggestionPopupController {
                 if (sentenceIndex != null) this._applySentenceEdit(sentenceIndex)
                 else this._applyEdit(suggestionId)
             }
+        })
+
+        // Typing in the edit box re-scores the draft after a pause.
+        this._popup.addEventListener('input', (e) => {
+            if (this._editing && e.target.classList?.contains('edit-text')) this._liveInput()
         })
 
         // Keep popup alive while hovered; schedule hide on leave
@@ -491,6 +507,7 @@ export class SuggestionPopupController {
         this._log('edit_start', { suggestion_id: suggestionId, variant: variantKey || null, text: startText })
         this._editing = { suggestionId }
         this._popup.innerHTML = this._renderEditPanel(s, startText)
+        this._startLiveScore(s.sentence_index, false)
         const ta = this._popup.querySelector('.edit-text')
         if (ta) {
             ta.focus()
@@ -555,6 +572,102 @@ export class SuggestionPopupController {
 
     _stopEditing() {
         this._editing = null
+        if (this._live) clearTimeout(this._live.timer)
+        this._live = null
+    }
+
+    // ── Live score while typing ──────────────────────────────
+
+    /** The line in an edit box that shows the draft's score. */
+    _liveScoreSlot() {
+        return this._scoreText ? '<div class="sentence-score live-score" aria-live="polite"></div>' : ''
+    }
+
+    /** What an edit box says about scoring, under the text. */
+    _scoreNote() {
+        return this._scoreText
+            ? 'De score hierboven volgt je tekst, kort nadat je stopt met typen.'
+            : 'De score wordt opnieuw berekend zodra je de tekst toepast.'
+    }
+
+    /**
+     * Start the live score of the edit box just rendered. A draft is scored
+     * LIVE_SCORE_DELAY_MS after the last keystroke, with at most one request
+     * in flight; a draft typed meanwhile is scored when that one returns.
+     * After a failure (a 429 from the rate limit, a time-out) the line says
+     * the score follows on Toepassen and nothing more is requested during
+     * this edit. `mayBeEmpty`: an empty box deletes the sentence.
+     */
+    _startLiveScore(sentenceIndex, mayBeEmpty) {
+        if (!this._scoreText || sentenceIndex == null || !this._editor.draftSentenceScore) return
+        this._live = { sentenceIndex, mayBeEmpty, timer: null, inFlight: false, off: false }
+        this._liveUpdate()
+    }
+
+    _liveInput() {
+        const live = this._live
+        if (!live || live.off) return
+        this._popup.querySelector('.live-score')?.classList.add('live-score-stale')
+        clearTimeout(live.timer)
+        live.timer = setTimeout(() => {
+            live.timer = null
+            this._liveUpdate()
+        }, LIVE_SCORE_DELAY_MS)
+    }
+
+    _liveShow(text, trend) {
+        const el = this._popup.querySelector('.live-score')
+        if (!el) return
+        el.textContent = text
+        el.className = `sentence-score live-score sentence-score-${trend}`
+    }
+
+    /** Show the score of the text now in the box, fetching it when unknown. */
+    _liveUpdate() {
+        const live = this._live
+        const ta = this._popup.querySelector('.edit-text')
+        if (!live || live.off || !ta) return
+        const draft = this._editor.draftSentenceScore(live.sentenceIndex, ta.value)
+        if (!draft.text) {
+            this._liveShow(live.mayBeEmpty ? 'Leeg: de zin wordt verwijderd.' : '', 'same')
+            return
+        }
+        if (draft.text.length > LIVE_SCORE_MAX_CHARS) {
+            this._liveShow('Te lang om tijdens het typen te scoren.', 'same')
+            return
+        }
+        if (draft.after) {
+            // Nothing changed (yet): the plain score, as in the sentence popup.
+            if (draft.after.score != null && draft.before?.score != null
+                && Math.abs(draft.after.score - draft.before.score) < 0.05) {
+                this._liveShow(`Deze zin: ${fmtScore(draft.after.score)} · niveau ${draft.after.level}`, 'same')
+                return
+            }
+            const line = sentenceScoreText(draft)
+            this._liveShow(line ? line.text : '', line ? line.trend : 'same')
+            return
+        }
+        if (live.inFlight) return  // re-checked when that request returns
+        live.inFlight = true
+        if (!this._popup.querySelector('.live-score')?.textContent) {
+            this._liveShow('Deze zin: score wordt berekend…', 'scoring')
+        }
+        this._scoreText(draft.text).then(
+            metrics => {
+                // Kept by the editor, so Toepassen needs no second request.
+                this._editor.setTextMetrics(draft.text, metrics)
+                if (this._live !== live) return
+                live.inFlight = false
+                // Still typing: the pause timer scores what the box then holds.
+                if (live.timer == null) this._liveUpdate()
+            },
+            () => {
+                if (this._live !== live) return
+                live.inFlight = false
+                live.off = true
+                clearTimeout(live.timer)
+                this._liveShow('Deze zin: score volgt bij Toepassen.', 'scoring')
+            })
     }
 
     // ── Free editing of a whole sentence ─────────────────────
@@ -643,6 +756,7 @@ export class SuggestionPopupController {
         this._currentSentenceIdx = idx
         this._popup.innerHTML = this._renderSentenceEditPanel(idx, startText)
         this._popup.scrollTop = 0
+        this._startLiveScore(idx, true)
         const ta = this._popup.querySelector('.edit-text')
         if (ta) {
             ta.focus()
@@ -680,12 +794,13 @@ export class SuggestionPopupController {
                 <div class="suggestion-header">
                     <span class="suggestion-type">Zin ${idx + 1} bewerken</span>
                 </div>
+                ${this._liveScoreSlot()}
                 <textarea class="edit-text" rows="4" lang="nl" spellcheck="true"
                     aria-label="Eigen tekst voor zin ${idx + 1}">${this._escapeHtml(startText)}</textarea>
                 <div class="edit-message" role="alert" hidden></div>
                 <div class="suggestion-note">
                     Je mag de zin ook in meer zinnen opsplitsen. Laat het vak leeg om de zin te verwijderen.${pendingNote}
-                    De score wordt opnieuw berekend zodra je de tekst toepast.
+                    ${this._scoreNote()}
                 </div>
                 <div class="suggestion-actions">
                     <button class="accept-btn sentence-apply-btn" data-sentence-index="${idx}" title="Toepassen (Ctrl+Enter)">Toepassen</button>
@@ -723,11 +838,12 @@ export class SuggestionPopupController {
                         <span class="text">${this._escapeHtml(currentOriginal)}</span>
                     </div>
                 </div>
+                ${this._liveScoreSlot()}
                 <textarea class="edit-text" rows="4" lang="nl" spellcheck="true"
                     aria-label="Eigen versie van de zin">${this._escapeHtml(startText)}</textarea>
                 <div class="edit-message" role="alert" hidden></div>
                 <div class="suggestion-note">
-                    Je eigen versie wordt niet door het taalmodel gecontroleerd. De score wordt opnieuw berekend zodra je hem toepast.
+                    Je eigen versie wordt niet door het taalmodel gecontroleerd. ${this._scoreNote()}
                 </div>
                 <div class="suggestion-actions">
                     <button class="accept-btn edit-apply-btn" data-suggestion-id="${id}" title="Toepassen (Ctrl+Enter)">Toepassen</button>

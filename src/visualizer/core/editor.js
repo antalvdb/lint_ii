@@ -1776,6 +1776,38 @@ export class EditorController {
         return true
     }
 
+    /**
+     * The score a draft text would give its sentence, for the live line in an
+     * edit box: { text, before, after } with the same before/after as
+     * getSentenceScoreChange, or { text, before, after: null } when the
+     * draft's metrics are not known yet (the popup then fetches them and
+     * hands them to setTextMetrics). Nothing is changed. Metrics are known
+     * for a text scored earlier, the sentence as it now reads, and a
+     * sentence-wide rewrite of this sentence that carries its own.
+     */
+    draftSentenceScore(sentenceIndex, text) {
+        const norm = t => (t || '').replace(/\s+/g, ' ').trim()
+        const clean = norm(text)
+        const before = this._sentenceScore(this._originalSentenceMetrics[sentenceIndex], sentenceIndex)
+        let metrics = this._metricsByText.get(clean) || null
+        // Not for a free edit still waiting for its score: until that arrives
+        // the sentence's effective metrics are those of the text before it.
+        if (!metrics && !this._userText.has(sentenceIndex)
+            && clean === norm(this._sentenceOutputText(sentenceIndex))) {
+            metrics = this._getEffectiveMetrics(sentenceIndex)
+        }
+        if (!metrics) {
+            for (const s of this.getSuggestionsForSentence(sentenceIndex)) {
+                if (!EditorController.isEditable(s)) continue
+                const v = (s.variants || []).find(x =>
+                    norm(x.suggested_text) === clean && x.new_sentence_metrics)
+                if (v) { metrics = v.new_sentence_metrics; break }
+            }
+        }
+        return { text: clean, before,
+                 after: metrics ? this._sentenceScore(metrics, sentenceIndex) : null }
+    }
+
     /** Drop the user's own text for a sentence and reopen the suggestions it
      *  superseded. Returns false when the sentence had no own text. */
     revertSentence(sentenceIndex) {
