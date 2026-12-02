@@ -24,7 +24,13 @@ pushing.** Don't assume the other side is idle.
 
 - Deploy: `git pull` + `sudo systemctl restart net.valkuil.lint-ii`
   (kickstart-style restarts do not re-read the env file; systemd restart does).
-- Current live provider: `LINT_PROVIDER=hetzner` → Qwen (Qwen3.6-35B-A3B-FP8),
+- **Current live provider (since 2026-12-02): `LINT_PROVIDER=mistral`**,
+  `LINT_II_LLM_MODEL=mistral-large-2512`, `LINT_II_MISTRAL_TEMPERATURE=0.3`
+  (the settings of the 2026-11-06 re-run), reasoning effort unset. The
+  Hetzner env file is kept as `/etc/lint-ii/lint-ii.env.hetzner`. When
+  appending to the env file, check that it ends in a newline first: a
+  `tee -a` once glued a new line onto the LanguageTool URL.
+- Live provider until 2026-12-02: `LINT_PROVIDER=hetzner` → Qwen (Qwen3.6-35B-A3B-FP8),
   temperature 0.3, thinking OFF (`chat_template_kwargs enable_thinking:false` —
   thinking ON burns max_tokens and yields 0 suggestions; see providers.py).
   Since 2026-10-14 Hetzner REPORTS the model as `Qwen/Qwen3.6-35B-A3B`
@@ -34,7 +40,7 @@ pushing.** Don't assume the other side is idle.
   `/api/v1` stops working on 2026-11-10 (the code now defaults to `/v1`,
   override with `LINT_II_HETZNER_BASE_URL`); the experiment ends on
   2026-12-08; the official product that replaces it will NOT offer Qwen.
-  So the live demo needs another provider by 2026-12-08. Frozen study pages
+  The live demo moved to Mistral on 2026-12-02 for that reason. Frozen study pages
   make no LLM calls and are unaffected.
 - Mistral (the UU-licensed alternative, `LINT_PROVIDER=mistral`) was blocked
   2026-09-25 to 2026-10-12 (402 `billing_customer_monthly_spending_limit_reached`,
@@ -54,8 +60,7 @@ pushing.** Don't assume the other side is idle.
   The d/t guard is now in (`24a446a`, `_breaks_finite_agreement`), and URL /
   e-mail tokens no longer fire word swaps (Large 2512 turned them into
   "de website"). Re-run 2026-11-06: 2512 + guards matches Qwen's recall at
-  ~2-3 points lower precision, and is the recommended live provider once
-  Hetzner ends (switching is Antal's call).
+  ~2-3 points lower precision; it became the live provider on 2026-12-02.
 - Result cache: disk-persisted (`~/.cache/lint-ii/result_cache.json`), survives
   restarts BY DESIGN; the key includes the running git commit + model name, so
   deploys invalidate naturally and startup re-warms the example texts.
@@ -223,7 +228,7 @@ pushing.** Don't assume the other side is idle.
   (18 Opus calls ≈ $0.21 before it was stopped, 2026-10-11).
   Measured against Qwen on all five eval sets (2026-10-12, `scripts/eval/README.md`
   "Claude Haiku 5.5 vs Qwen3.6"): slightly lower recall, fewer connectives,
-  better swap semantics; `medium` effort bought nothing. Live stays on Qwen.
+  better swap semantics; `medium` effort bought nothing. Live stayed on Qwen at the time.
 
 ## Product context (why this exists)
 
